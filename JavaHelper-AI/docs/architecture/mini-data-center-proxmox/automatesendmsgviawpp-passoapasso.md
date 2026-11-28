@@ -219,6 +219,54 @@ docker compose run --rm wpp-app
 * **Resultado:** Chrome inicializou com sucesso e a aplicação conectou no Selenium Grid.
 
 
+---
+docker-compose.yml
+```  
+version: '3.8'
+
+services:
+  selenium-chrome:
+    image: selenium/standalone-chrome:latest
+    container_name: selenium-chrome
+    restart: always
+    ports:
+      - "4444:4444"
+      - "7900:7900"
+    shm_size: "2g"
+    volumes:
+      - ~/selenium-chrome-profile:/home/seluser/.config/google-chrome
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - SE_EVENT_BUS_HOST=[IP_ADDRESS]
+      - SE_EVENT_BUS_PORT=4442
+
+  wpp-app:
+    build: .
+    container_name: wpp-app
+    restart: on-failure
+    depends_on:
+      - selenium-chrome
+    environment:
+      - SELENIUM_REMOTE_URL=http://selenium-chrome:4444/wd/hub
+      - CHROME_OPTIONS=--no-sandbox --disable-dev-shm-usage
+    volumes:
+      - ./data:/app/data
+    networks:
+      - wpp-network
+
+volumes:
+  selenium-chrome-profile:
+    driver: local
+
+networks:
+  wpp-network:
+    driver: bridge
+
+```
+---
+
+
 
 
 ## 🗺️ Roteiro Geral das Etapas para desenvolvimento
@@ -326,333 +374,97 @@ Traefik/Nginx Reverse Proxy
 
 
 
-
-### ANEXO FASE 1.
+## ANEXO FASE 1.
 
 Fase 01 - Preparação da vm-ubuntu-workstation para Ambiente Docker
 
-Validação:
+**Data da validação final:** 02/11/2026 (após reboot)
 
+### Ambiente
+
+```bash
 cat /etc/os-release
 whoami
+```
 
+Ubuntu 24.04.4 LTS (Noble Numbat), usuário `golbery`.
 
-Resultado:
+### Instalação do Docker
 
-Ubuntu 24.04.4 LTS (Noble Numbat)
-Usuário: golbery
+Atualização, dependências (`ca-certificates curl gnupg lsb-release`), chave GPG em `/etc/apt/keyrings/docker.gpg`, repositório oficial `docker.list`, instalação de `docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin` e `sudo usermod -aG docker golbery` (reconectar o SSH). Os comandos são os do roteiro original.
 
-Instalação do Docker
-Atualização dos repositórios
-sudo apt update
-sudo apt upgrade -y
+> **Segurança:** o grupo `docker` equivale a acesso root na VM. O usuário `golbery` é o mesmo do bastion e dos túneis até o banco.
 
-Instalação das dependências
-sudo apt install -y \
-ca-certificates \
-curl \
-gnupg \
-lsb-release
+### Problemas encontrados e correções
 
-Configuração do repositório oficial Docker
+**1. Podman interceptando o comando `docker`.** O `docker version` mostrava "Emulate Docker CLI using podman". Os pacotes `podman` e `podman-docker` foram removidos com `apt remove`. Resta o estado `rc` (configurações residuais), e o `apt purge -y podman` é opcional. A verificação correta é `dpkg -l | grep '^ii.*podman' || echo "sem podman"`.
 
-Criar diretório da chave GPG:
+**2. `docker.list` vazio.** O `apt policy docker-ce` retornava `Candidate: (none)`. O arquivo foi recriado com o codename `noble` fixo, e o candidato passou a ser `5:29.9.2`.
 
-sudo install -m 0755 -d /etc/apt/keyrings
+**3. `TLS handshake timeout` no `docker pull`.**
 
+*Hipótese inicial (MTU): não confirmada.* O MTU da `ens18` era 1400 e foi reduzido a 1350. Os testes `ping -M do -s 1472` e `-s 1400` falharam por limite local da interface (mensagem "message too long"), não por limite do caminho. Só o `-s 1300` foi informativo. O ajuste de MTU **não resolveu** o sintoma.
 
-Importar chave:
+*Causa provável: IPv6 até o registry (hipótese forte, não prova formal).*
 
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | \
-sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+| Evidência | Resultado |
+|---|---|
+| `curl -4` ao registry, 10 tentativas | 401 em ~0,5 s, 8 IPs diferentes |
+| `curl` sem `-4` | Escolheu IPv6 (`2600:1f18:...`) e estourou 15 s |
+| `docker pull hello-world` ×4 | Todos `TLS handshake timeout` |
+| Após `sysctl net.ipv6.conf.ens18.disable_ipv6=1` | `hello-world`, `alpine` e `busybox` baixados sem erro |
+| Após o reboot | IPv6 permanece desabilitado e o pull segue funcionando |
 
+O sucesso registrado anteriormente para o `hello-world` não se reproduziu nesta sessão. O endereço IPv6 da VM é dinâmico (SLAAC, com rota anunciada pelo roteador e expiração), o que é compatível com comportamento intermitente, mas isso é uma suposição. **Não testado:** religar o IPv6 e ver o erro voltar, e a comparação de MTU em IPv6 (o teste controlado foi invalidado porque o IPv6 já estava desligado). O roteador anuncia `mtu 1492` na rota padrão IPv6, e o mecanismo exato da falha não foi determinado.
 
-Permissões:
+### Configurações aplicadas (persistentes)
 
-sudo chmod a+r /etc/apt/keyrings/docker.gpg
+| Arquivo | Conteúdo / finalidade |
+|---|---|
+| `/etc/netplan/50-cloud-init.yaml` | `ens18` com `mtu: 1350`; `ens19` sem MTU explícito (1500) |
+| `/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg` | `network: {config: disabled}`. O `90-installer-network.cfg` está desatualizado (sem `mtu` e sem a `ens19`) e sobrescreveria a rede se o cloud-init a regenerasse |
+| `/etc/docker/daemon.json` | `"mtu": 1350`, `"log-driver": "local"`, `max-size 10m`, `max-file 3` |
+| `/etc/sysctl.d/99-ipv6-ens18.conf` | `net.ipv6.conf.ens18.disable_ipv6 = 1` |
 
+O IPv6 foi desligado só na `ens18`, preservando o loopback. O ambiente é IPv4 por desenho. Isso **contorna** o sintoma na VM e não corrige a rede que anuncia IPv6 com problema.
 
-Criar repositório:
+**Decisão:** o MTU 1350 foi mantido **por precaução**, não como correção comprovada. O IPv4 passa nele normalmente e os 50 bytes não pesam.
 
-echo \
-"deb [arch=$(dpkg --print-architecture) \
-signed-by=/etc/apt/keyrings/docker.gpg] \
-https://download.docker.com/linux/ubuntu \
-$(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
-sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+### Validação final (após reboot em 02/11/2026 22:09 UTC)
 
+| Verificação | Resultado |
+|---|---|
+| `ens18` | MTU 1350 persistente |
+| IPv6 em `ens18` | `disable_ipv6 = 1`, sem endereço global |
+| `docker version` | Client/Server Docker Engine Community 29.9.2 |
+| `docker info` | `Server=29.9.2 Logging=local` |
+| `systemctl is-enabled docker containerd` | `enabled` `enabled` |
+| `docker run --rm hello-world` | "Hello from Docker!" |
+| `docker run --rm alpine ip link show eth0` | MTU 1350 (default bridge) |
+| `docker pull busybox` (pós-reboot) | Sucesso |
+| `docker compose version` | v5.6.1 |
+| `id` | Usuário no grupo `docker` |
+| Rede interna | `ens19` UP com `192.168.100.25/24` |
 
-Atualizar repositórios:
+**Versões:** Docker Engine 29.9.2 (API 1.56), containerd 2.4.2, runc 1.5.2, Compose 5.6.1.
 
-sudo apt update
+### Pendências fora do escopo da Fase 1
 
-Primeira Instalação do Docker
+- **PostgreSQL da vm-db recusa conexão em `192.168.100.20:5432`** (`Connection refused`, ou seja, o host responde). O teste de isolamento passou: o PC recebeu timeout ao tentar alcançar a rede interna direto. Pendente: controle de portas 22/5432 e diagnóstico na vm-db. Não bloqueia o `automatesendmsgviawpp`, que usa CSV.
+- **vm-app:** verificar IPv6 global e `curl -6` ao registry (o deploy depende de `git pull` e `docker pull`).
+- **Rede do Compose (Fase 3):** definir e validar o MTU na rede `wpp-network` e confirmar que a saída é por IPv4.
+- **IP do PC:** o `SourceAddress` observado foi `192.168.0.29`, e a documentação diz `192.168.0.34`. Conferir na Fase 2 (SMB).
+- **Documentação:** atualizar o `mini-datacenter-documentation.md` (MTU 1350 e IPv6 desligado na `ens18` da workstation).
 
-Instalação inicial:
+### Estado final da Fase 1
 
-sudo apt install -y \
-docker-ce \
-docker-ce-cli \
-containerd.io \
-docker-buildx-plugin \
-docker-compose-plugin
+✅ **Concluída.** A workstation está pronta como host Docker (Engine, Compose, MTU persistente, logs com rotação e pull funcionando após reboot).
 
+### Próxima fase
 
-Adicionar o usuário ao grupo Docker:
+Fase 2: integração do código-fonte do Windows com a workstation via SMB/CIFS (`/mnt/devcode`).
 
-sudo usermod -aG docker golbery
 
 
-Reconectar via SSH.
-
-Problema Encontrado
-
-Ao executar:
-
-docker version
-
-
-foi identificado:
-
-Emulate Docker CLI using podman.
-Client: Podman Engine
-
-
-O comando Docker estava sendo interceptado pelo Podman.
-
-Verificações:
-
-dpkg -l | grep podman
-
-
-Resultado:
-
-podman
-podman-docker
-
-
-Verificações:
-
-which docker
-
-
-e
-
-docker info
-
-
-confirmaram que o ambiente estava utilizando Podman em vez do Docker Engine.
-
-Problema de Conectividade Inicial
-
-Ao executar:
-
-docker run hello-world
-
-
-ocorreu:
-
-TLS handshake timeout
-
-
-Durante a investigação foi identificado que o laboratório já possuía histórico de problemas relacionados a MTU.
-
-Diagnóstico de MTU
-
-Verificação:
-
-ip link show ens18
-
-
-Resultado inicial:
-
-MTU 1400
-
-
-Testes:
-
-ping -M do -s 1472 8.8.8.8
-
-
-Falhou.
-
-ping -M do -s 1400 8.8.8.8
-
-
-Falhou.
-
-ping -M do -s 1300 8.8.8.8
-
-
-Funcionou.
-
-Posteriormente a interface foi ajustada para:
-
-MTU 1350
-
-Remoção do Podman
-
-Remover os pacotes conflitantes:
-
-sudo apt remove -y \
-podman \
-podman-docker
-
-
-Após a remoção o comando:
-
-which docker
-
-
-não retornava mais nenhum binário válido.
-
-Problema Secundário
-
-Durante a investigação foi identificado que:
-
-cat /etc/apt/sources.list.d/docker.list
-
-
-estava vazio.
-
-Consequentemente:
-
-apt policy docker-ce
-
-
-retornava:
-
-Candidate: (none)
-
-Recriação do Repositório Docker
-
-Corrigido com:
-
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" | \
-sudo tee /etc/apt/sources.list.d/docker.list
-
-
-Atualização:
-
-sudo apt update
-
-
-Validação:
-
-apt policy docker-ce
-
-
-Resultado:
-
-Candidate: 5:29.9.2
-
-Instalação Definitiva do Docker
-
-Instalar:
-
-sudo apt install -y \
-docker-ce \
-docker-ce-cli \
-containerd.io \
-docker-buildx-plugin \
-docker-compose-plugin
-
-Validação do Serviço
-
-Verificar:
-
-sudo systemctl status docker
-
-
-Resultado:
-
-Active: active (running)
-
-Validação do Engine
-
-Comando:
-
-docker version
-
-
-Resultado:
-
-Client: Docker Engine - Community
-Server: Docker Engine - Community
-Version: 29.9.2
-
-
-Validando que:
-
-Docker Engine instalado
-Docker Daemon funcional
-Containerd funcional
-Docker CLI funcional
-Sem dependência do Podman
-Validação de Conectividade com Docker Hub
-
-Teste:
-
-curl -I https://registry-1.docker.io/v2/
-
-
-Resultado:
-
-HTTP/2 401
-
-
-Comportamento esperado para o endpoint da Registry API.
-
-Posteriormente:
-
-docker pull hello-world
-
-
-executado com sucesso.
-
-Estado Final da Fase 1
-Objetivos alcançados
-✅ Ubuntu atualizado
-✅ Docker Repository configurado
-✅ Chave GPG instalada
-✅ Containerd instalado
-✅ Docker Engine instalado
-✅ Docker Compose Plugin instalado
-✅ Usuário golbery no grupo docker
-✅ Problema de MTU investigado
-✅ Conectividade com Docker Hub validada
-✅ Conflito Podman removido
-✅ Docker Service ativo
-✅ Docker Client/Server validados
-Versões Instaladas
-docker version
-
-
-Resultado:
-
-Docker Engine Community: 29.9.2
-API Version: 1.56
-Containerd: 2.4.2
-runc: 1.5.2
-Docker Compose Plugin: 5.6.1
-
-Próxima Fase
-Fase 2
-
-Integração do código-fonte do Windows com a workstation utilizando SMB/CIFS.
-
-Arquitetura:
-
-PC Windows
-     ↓
-SMB Share
-     ↓
-/mnt/devcode
-     ↓
-Docker Compose
-     ↓
-automatesendmsgviawpp
-
-
-Status da Fase 1: ✅ Concluída.
-
+---
+## ANEXO FASE 2.
