@@ -82,3 +82,7 @@
 - [ ] Pressionar `Enter` no terminal da `vm-app` após confirmação do login.
 - [ ] Realizar teste de envio com um número de teste.
 - [ ] Validar a persistência de login (interromper e reexecutar sem exigir novo QR Code).
+
+
+# ✅ Checklist - automatesendmsgviawpp para desenvolvimento
+
